@@ -1,0 +1,285 @@
+---
+# This workflow is triggered on pull request closure for branch 'rc'.
+# It is responsible for building the Android app, running tests, and uploading artifacts.
+# It also manages versioning based on labels applied to the pull request.
+#
+# The versioning works as follows (see .github/config/version-labels.json):
+# - major → major bump; minor / feature → minor; patch / bug → patch (aliases in the same tier are OK)
+# - If the pull request is merged and has no version labels, it will bump the build number only.
+#   For example, if the current version is 1.0.0+5, it will become 1.0.0-RC+6.
+# - Cross-tier labels are blocked by pr_version_labels.yml before merge.
+# - If the pull request is merged and has the label 'no-build', it will skip the build process.
+#
+name: staging-workflow
+on:
+  pull_request:
+    branches: ["rc"]
+    paths-ignore:
+      # The workflow updates pubspec version after a successful deploy.
+      # Ignoring pubspec changes prevents any accidental feedback-loop triggers
+      # if this workflow ever adds push-based triggers in the future.
+      - "apps/multichoice/pubspec.yaml"
+    types:
+      - closed
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Dry run (manual testing): do not commit, tag, or publish"
+        required: true
+        type: boolean
+        default: true
+
+concurrency:
+  group: staging-workflow-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  preBuild:
+    name: Prebuild - Version Management
+    if: ${{ github.event_name == 'workflow_dispatch' || (github.event.pull_request.merged == true && contains(github.event.pull_request.labels.*.name, 'no-build') == false) }}
+    runs-on: ubuntu-latest
+    concurrency:
+      group: version-management-staging
+      cancel-in-progress: false
+    outputs:
+      version_number: ${{ steps.version_management.outputs.version_number }}
+      version_part: ${{ steps.version_management.outputs.version_part }}
+      build_number: ${{ steps.version_management.outputs.build_number }}
+
+    steps:
+      ##############################################
+      # Checkout Repository
+      ##############################################
+      - name: Checkout Repository
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      ##############################################
+      # Generate GitHub App Token
+      ##############################################
+      - name: Generate GitHub App Token
+        id: generate_token
+        uses: peter-murray/workflow-application-token-action@v5
+        with:
+          application_id: ${{ secrets.VERSION_BOT_APP_ID }}
+          application_private_key: ${{ secrets.VERSION_BOT_APP_PRIVATE_KEY }}
+
+      ##############################################
+      # Check Version Labels
+      ##############################################
+      - name: Check Version Labels
+        id: check_labels
+        uses: ./.github/actions/check-version-labels
+        with:
+          labels: ${{ github.event_name == 'pull_request' && toJson(github.event.pull_request.labels) || '[]' }}
+          target_branch: rc
+
+      ##############################################
+      # Version Management
+      ##############################################
+      - name: Version Management
+        id: version_management
+        uses: ./.github/actions/version-management
+        with:
+          github_token: ${{ steps.generate_token.outputs.token }}
+          pubspec_path: apps/multichoice/pubspec.yaml
+          branch_name: rc
+          bump_type: ${{ steps.check_labels.outputs.bump_type }}
+          version_suffix: "-RC"
+          commit_changes: "false"
+
+  build:
+    name: Builds Android App
+    needs: [preBuild]
+    runs-on: ubuntu-latest
+    environment:
+      name: staging
+      url: https://play.google.com/console/u/0/developers/8783535225973670504/app/4976133683768209199/tracks/internal-testing
+    permissions:
+      contents: write
+      packages: read
+      statuses: write
+    steps:
+      ##############################################
+      # Checkout Repository
+      ##############################################
+      - name: Checkout Repository
+        uses: actions/checkout@v6
+
+      ##############################################
+      # Set up Flutter and Java
+      ##############################################
+      - name: Set up Flutter and Java
+        uses: ./.github/actions/setup-flutter-with-java
+
+      ##############################################
+      # Download and Prepare Android Keystore, Config, Google Services
+      ##############################################
+      - name: Prepare Android release files (PROD)
+        uses: ./.github/actions/prepare-android-release-files
+        with:
+          android_keystore_base64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          store_password: ${{ secrets.STORE_PASSWORD }}
+          key_password: ${{ secrets.KEY_PASSWORD }}
+          key_alias: ${{ secrets.KEY_ALIAS }}
+          config_b64: ${{ secrets.PROD_CONFIG_B64 }}
+          google_services_b64: ${{ secrets.PROD_GOOGLE_SERVICES_B64 }}
+          flavor: prod
+          package_name: co.za.zanderkotze.multichoice
+
+      - name: Create and Validate google-services.json file
+        working-directory: apps/multichoice/android/app/
+        env:
+          ANDROID_APP_ID: ${{ secrets.ANDROID_APP_ID }}
+          ANDROID_API_KEY: ${{ secrets.ANDROID_API_KEY }}
+        run: |
+          set -euo pipefail
+          printf '%s' "${{ secrets.GOOGLE_SERVICES_JSON_B64 }}" | base64 --decode > google-services.json
+          python3 - <<'PY'
+          import json
+          import os
+
+          with open('google-services.json', encoding='utf-8') as f:
+            config = json.load(f)
+
+          package_name = 'co.za.zanderkotze.multichoice'
+          matching_clients = [
+            client for client in config.get('client', [])
+            if client.get('client_info', {}).get('android_client_info', {}).get('package_name') == package_name
+          ]
+
+          if not matching_clients:
+            raise SystemExit(f'google-services.json does not contain package {package_name}.')
+
+          client = matching_clients[0]
+          mobilesdk_app_id = client.get('client_info', {}).get('mobilesdk_app_id')
+          if mobilesdk_app_id != os.environ['ANDROID_APP_ID']:
+            raise SystemExit(
+              'ANDROID_APP_ID secret does not match google-services.json '
+              f'({os.environ["ANDROID_APP_ID"]} != {mobilesdk_app_id}).'
+            )
+
+          api_keys = client.get('api_key', [])
+          if not api_keys:
+            raise SystemExit('google-services.json does not contain an Android API key.')
+
+          current_api_key = api_keys[0].get('current_key')
+          if current_api_key != os.environ['ANDROID_API_KEY']:
+            raise SystemExit(
+              'ANDROID_API_KEY secret does not match google-services.json '
+              f'({os.environ["ANDROID_API_KEY"]} != {current_api_key}).'
+            )
+
+          print('google-services.json parsed and validated successfully.')
+          PY
+
+      ##############################################
+      # Build App Bundle
+      ##############################################
+      - name: Build App Bundle
+        env:
+          FLUTTER_BUILD_NAME: ${{ needs.preBuild.outputs.version_part }}
+          FLUTTER_BUILD_NUMBER: ${{ needs.preBuild.outputs.build_number }}
+        run: flutter build appbundle --release --target lib/main_production.dart --flavor prod --dart-define-from-file=config/production_config.json --build-name=${{ env.FLUTTER_BUILD_NAME }} --build-number=${{ env.FLUTTER_BUILD_NUMBER }}
+        working-directory: apps/multichoice/
+
+      ##############################################
+      # Upload App Bundle as Artifact
+      ##############################################
+      - name: Upload Android App Bundle
+        uses: actions/upload-artifact@v7
+        with:
+          name: "android-release-appbundle"
+          path: ./apps/multichoice/build/app/outputs/bundle/prodRelease/app-prod-release.aab
+
+      ###############################################
+      # Release to Google Play Internal Track
+      ###############################################
+      - name: Release Build to internal track
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
+        uses: r0adkll/upload-google-play@v1
+        with:
+          releaseFiles: apps/multichoice/build/app/outputs/bundle/prodRelease/app-prod-release.aab
+          serviceAccountJsonPlainText: ${{ secrets.SERVICE_ACCOUNT_JSON }}
+          packageName: "co.za.zanderkotze.multichoice"
+          track: "internal"
+          releaseName: ${{ needs.preBuild.outputs.version_number }}
+          status: "completed"
+
+      ##############################################
+      # Commit Version Update (after successful deploy)
+      ##############################################
+      - name: Generate GitHub App Token (for version commit)
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
+        id: generate_token_commit
+        uses: peter-murray/workflow-application-token-action@v5
+        with:
+          application_id: ${{ secrets.VERSION_BOT_APP_ID }}
+          application_private_key: ${{ secrets.VERSION_BOT_APP_PRIVATE_KEY }}
+
+      - name: Commit Version Update
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
+        uses: ./.github/actions/version-management
+        with:
+          github_token: ${{ steps.generate_token_commit.outputs.token }}
+          pubspec_path: apps/multichoice/pubspec.yaml
+          branch_name: rc
+          bump_type: none
+          target_version: ${{ needs.preBuild.outputs.version_number }}
+          version_suffix: "-RC"
+          commit_changes: "true"
+
+      ##############################################
+      # Create New Tag
+      ##############################################
+      - name: Create New Tag
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
+        uses: ./.github/actions/create-git-tag
+        with:
+          version_number: ${{ needs.preBuild.outputs.version_number }}
+          tag_strategy: "full"
+          allowed_formats: "rc"
+
+      ##############################################
+      # Send Success Notification
+      ##############################################
+      - name: Send Success Notification
+        uses: ./.github/actions/deployment-notification
+        with:
+          deployment_status: success
+          environment: staging
+          version: ${{ needs.preBuild.outputs.version_number }}
+          branch: rc
+          dry_run: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || false }}
+          webhook_url: ${{ secrets.DEPLOYMENT_WEBHOOK_URL }}
+          email_recipients: ${{ secrets.DEPLOYMENT_EMAIL_RECIPIENTS }}
+
+  notify-failure:
+    name: Notify Deployment Failure
+    needs: [preBuild, build]
+    runs-on: ubuntu-latest
+    if: failure() && needs.preBuild.result != 'skipped'
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      ##############################################
+      # Checkout Repository
+      ##############################################
+      - name: Checkout Repository
+        uses: actions/checkout@v6
+
+      ##############################################
+      # Send Failure Notification
+      ##############################################
+      - name: Send Failure Notification
+        uses: ./.github/actions/deployment-notification
+        with:
+          deployment_status: failure
+          environment: staging
+          version: ${{ needs.preBuild.outputs.version_number }}
+          branch: rc
+          dry_run: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || false }}
+          webhook_url: ${{ secrets.DEPLOYMENT_WEBHOOK_URL }}
+          email_recipients: ${{ secrets.DEPLOYMENT_EMAIL_RECIPIENTS }}
